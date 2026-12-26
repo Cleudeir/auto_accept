@@ -3,6 +3,37 @@ import json
 import logging
 from utils import get_config_load_path, get_config_save_path
 
+# Keywords that certify the centred dialog is really the match-found screen.
+DEFAULT_OCR_MATCH_KEYWORDS = [
+    "partida encontrada",
+    "sua partida esta pronta",
+    "partida esta pronta",
+    "pronto para lutar",
+    "aceitar partida",
+    "your game is ready",
+    "game is ready",
+    "ready to battle",
+    "accept match",
+]
+
+# Keywords that identify a different centred dialog (friend request, party
+# invite, coach invite...).  If any of these show up, the match is rejected
+# even though the button also says "Aceitar" / "Accept".
+DEFAULT_OCR_REJECT_KEYWORDS = [
+    "pedido de amizade",
+    "pedido de amigo",
+    "novo amigo",
+    "adicionar amigo",
+    "convite de grupo",
+    "convidando voce",
+    "convite de partida",
+    "friend request",
+    "new friend",
+    "party invite",
+    "invited you",
+    "coach",
+]
+
 class ConfigModel:
     """Model for handling application configuration"""
     
@@ -33,7 +64,13 @@ class ConfigModel:
             "telegram_message": "⚠️ Partida encontrada no Dota 2! Aceitando automaticamente.",
             "telegram_send_screenshots": True,
             "telegram_screenshot_interval": 60,
-            "telegram_notify_events": True
+            "telegram_notify_events": True,
+            # OCR validation of the match-found dialog
+            "ocr_validation_enabled": True,
+            "ocr_required": False,
+            "ocr_tesseract_cmd": "",
+            "ocr_match_keywords": list(DEFAULT_OCR_MATCH_KEYWORDS),
+            "ocr_reject_keywords": list(DEFAULT_OCR_REJECT_KEYWORDS),
         }
     
     def load(self):
@@ -241,3 +278,50 @@ class ConfigModel:
     @auto_detect_dota_monitor.setter
     def auto_detect_dota_monitor(self, value):
         self.set("auto_detect_dota_monitor", bool(value))
+
+    @property
+    def ocr_validation_enabled(self):
+        return self._config.get("ocr_validation_enabled", True)
+
+    @ocr_validation_enabled.setter
+    def ocr_validation_enabled(self, value):
+        self.set("ocr_validation_enabled", bool(value))
+
+    @property
+    def ocr_required(self):
+        """When True a missing/unreadable OCR never accepts the match."""
+        return self._config.get("ocr_required", False)
+
+    @ocr_required.setter
+    def ocr_required(self, value):
+        self.set("ocr_required", bool(value))
+
+    @property
+    def ocr_tesseract_cmd(self):
+        return self._config.get("ocr_tesseract_cmd", "")
+
+    @ocr_tesseract_cmd.setter
+    def ocr_tesseract_cmd(self, value):
+        self.set("ocr_tesseract_cmd", str(value).strip())
+
+    @property
+    def ocr_match_keywords(self):
+        return self._config.get(
+            "ocr_match_keywords", list(DEFAULT_OCR_MATCH_KEYWORDS)
+        )
+
+    @ocr_match_keywords.setter
+    def ocr_match_keywords(self, value):
+        if isinstance(value, list):
+            self.set("ocr_match_keywords", [str(v) for v in value])
+
+    @property
+    def ocr_reject_keywords(self):
+        return self._config.get(
+            "ocr_reject_keywords", list(DEFAULT_OCR_REJECT_KEYWORDS)
+        )
+
+    @ocr_reject_keywords.setter
+    def ocr_reject_keywords(self, value):
+        if isinstance(value, list):
+            self.set("ocr_reject_keywords", [str(v) for v in value])

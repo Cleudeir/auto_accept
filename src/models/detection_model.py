@@ -1,15 +1,24 @@
 import os
 import logging
+import hashlib
 import cv2
 import numpy as np
 import pyautogui
 import platform
+import unicodedata
 from PIL import Image
 from skimage.metrics import structural_similarity as ssim
 from typing import Tuple, Optional, Dict, List
 from models.window_model import WindowModel
 import psutil
 from utils import get_resource_path
+
+# OCR is optional at runtime: without it the app still works, it just cannot
+# certify the text of the match-found dialog.
+try:
+    import pytesseract
+except Exception:  # pragma: no cover - depends on the environment
+    pytesseract = None
 
 # Windows-specific imports with platform check
 if platform.system() == "Windows":
@@ -34,6 +43,7 @@ class DetectionModel:
     def __init__(
         self, screenshot_model=None, score_threshold: float = 0.7, config_model=None
     ):
+        self.logger = logging.getLogger("Dota2AutoAccept.DetectionModel")
         self.reference_images = self._load_reference_images()
         self.screenshot_model = screenshot_model
         self.ocr_cache = {}
@@ -46,6 +56,21 @@ class DetectionModel:
         self.window_model = WindowModel(config_model)  # Enhanced window management
         self.dota2_monitor = None  # Track which monitor Dota 2 is on
         self.monitor_screenshots = {}  # Cache for monitor screenshots
+        self._tesseract_ready = None  # None = not probed yet
+        self._tesseract_langs = None
+
+    def _setup_tessdata_dir(self):
+        """Point tesseract at the bundled language data when available.
+
+        The project's `bin/tessdata` folder ships `eng` and `por`, so OCR works
+        without writing to the Program Files installation and travels inside
+        the PyInstaller bundle.
+        """
+        tessdata_dir = os.path.join(get_resource_path("bin"), "tessdata")
+        if os.path.isdir(tessdata_dir):
+            os.environ["TESSDATA_PREFIX"] = tessdata_dir
+            return True
+        return False
 
     def set_score_threshold(self, threshold: float):
         """Set the threshold for highest_score detection"""
@@ -54,8 +79,11 @@ class DetectionModel:
         if self.config_model:
             self.config_model.detection_threshold = threshold
 
-    # Types that represent the match-accept dialog (center of screen)
-    _CENTER_CROP_TYPES = {"dota", "dota2_plus"}
+    # Types that are centered dialogs/popups (compare only the centre region
+    # instead of the whole screen, which varies with the lobby background).
+    # All popups/dialogs are centered on screen, so compare only the
+    # central region for every reference type instead of the whole screen.
+    _CENTER_CROP_TYPES = {"dota", "dota2_plus", "read_check", "ad", "10min", "long_wait"}
     # Percentage of image to keep from center (width%, height%)
     _CENTER_CROP_W = 0.42
     _CENTER_CROP_H = 0.45
@@ -78,6 +106,203 @@ class DetectionModel:
         left = (w - new_w) // 2
         top = (h - new_h) // 2
         return img.crop((left, top, left + new_w, top + new_h))
+
+    # ------------------------------------------------------------------
+    # OCR validation of the match-found dialog
+    # ------------------------------------------------------------------
+    # The dialog used for OCR is a bit wider than the SSIM crop so the title
+    # text ("PARTIDA ENCONTRADA" / "YOUR GAME IS READY") is included, while
+    # still excluding the screen corners where friend-request and party-invite
+    # popups usually appear.
+    _OCR_CROP_W = 0.60
+    _OCR_CROP_H = 0.60
+    # Cap the width handed to tesseract: the popup text is large, so a smaller
+    # image keeps OCR fast enough for the 1s detection loop.
+    _OCR_MAX_WIDTH = 1100
+    _OCR_CACHE_LIMIT = 16
+
+    def _normalize_ocr_text(self, text: str) -> str:
+        """Lowercase, strip accents and collapse whitespace for comparison."""
+        if not text:
+            return ""
+        decomposed = unicodedata.normalize("NFKD", text)
+        without_accents = "".join(
+            ch for ch in decomposed if not unicodedata.combining(ch)
+        )
+        return " ".join(without_accents.lower().split())
+
+    def _get_tesseract_langs(self) -> Optional[str]:
+        """Return the best available language string, probing once."""
+        if self._tesseract_langs is not None:
+            return self._tesseract_langs or None
+
+        self._tesseract_langs = ""
+        try:
+            available = set(pytesseract.get_languages(config=""))
+        except Exception:
+            available = set()
+
+        chosen = []
+        # Portuguese first: it is the client language this app is built for and
+        # its traineddata also reads the English fallback text well.
+        for lang in ("por", "eng"):
+            if lang in available:
+                chosen.append(lang)
+        if not chosen and "eng" in available:
+            chosen.append("eng")
+
+        self._tesseract_langs = "+".join(chosen)
+        return self._tesseract_langs or None
+
+    def _is_tesseract_ready(self) -> bool:
+        """Check once that the tesseract binary can actually be executed."""
+        if self._tesseract_ready is not None:
+            return self._tesseract_ready
+
+        self._tesseract_ready = False
+        if pytesseract is None:
+            self.logger.warning(
+                "pytesseract is not installed - OCR validation of the match "
+                "screen is unavailable."
+            )
+            return False
+
+        try:
+            cmd = getattr(self.config_model, "ocr_tesseract_cmd", "") if self.config_model else ""
+            if cmd:
+                pytesseract.pytesseract.tesseract_cmd = cmd
+            self._setup_tessdata_dir()
+            lang = self._get_tesseract_langs()
+            pytesseract.get_tesseract_version()
+            self._tesseract_ready = True
+            self.logger.info(f"OCR validation enabled (tesseract, lang={lang or 'default'})")
+        except Exception as e:
+            self.logger.warning(
+                f"Tesseract binary is not usable ({e}). Install Tesseract OCR "
+                "and set 'ocr_tesseract_cmd' in config.json to enable match "
+                "text validation."
+            )
+        return self._tesseract_ready
+
+    def _ocr_match_dialog_text(self, img: Image.Image) -> Optional[str]:
+        """Run OCR over the centred dialog, returning None when unavailable.
+
+        Results are cached by the pixel signature of the dialog, so an unchanged
+        popup is only read once.  There is deliberately no time-based reuse:
+        a different dialog showing up shortly after a real match must never
+        inherit the previous verdict.
+        """
+        if img is None:
+            return None
+
+        cropped = self._crop_center(img, self._OCR_CROP_W, self._OCR_CROP_H)
+        if cropped.mode != "L":
+            cropped = cropped.convert("L")
+        if cropped.width > self._OCR_MAX_WIDTH:
+            new_height = max(1, int(cropped.height * self._OCR_MAX_WIDTH / cropped.width))
+            cropped = cropped.resize(
+                (self._OCR_MAX_WIDTH, new_height), Image.Resampling.LANCZOS
+            )
+
+        signature = hashlib.md5(cropped.tobytes()).hexdigest()
+        if signature in self.ocr_cache:
+            return self.ocr_cache[signature]
+
+        lang = self._get_tesseract_langs()
+        text = pytesseract.image_to_string(cropped, lang=lang or "eng", config="--psm 6")
+
+        if len(self.ocr_cache) >= self._OCR_CACHE_LIMIT:
+            self.ocr_cache.pop(next(iter(self.ocr_cache)))
+        self.ocr_cache[signature] = text
+        return text
+
+    def _find_keywords(self, text: str, keywords) -> List[str]:
+        """Return the keywords present in the normalized text."""
+        if not text:
+            return []
+        hits = []
+        for keyword in keywords or []:
+            normalized_keyword = self._normalize_ocr_text(str(keyword))
+            if normalized_keyword and normalized_keyword in text:
+                hits.append(normalized_keyword)
+        return hits
+
+    def validate_match_screen_text(self, img: Image.Image) -> Tuple[bool, str]:
+        """Certify that the centred dialog really is the match-found screen.
+
+        The accept button text ("Aceitar" / "Accept") is not enough: friend
+        requests and party invites also offer "Aceitar".  So the dialog must
+        additionally carry match-specific wording, and must not look like a
+        friend/party invite.
+
+        Returns (accepted, reason).  When the text was read successfully a
+        rejection is always honoured.  When no verdict could be produced at all
+        (tesseract missing, empty read) the `ocr_required` config decides.
+        """
+        ocr_enabled = (
+            self.config_model.ocr_validation_enabled if self.config_model else True
+        )
+        if not ocr_enabled:
+            return True, "ocr_validation_enabled is off"
+
+        ocr_required = self.config_model.ocr_required if self.config_model else False
+
+        if not self._is_tesseract_ready():
+            if ocr_required:
+                return False, "tesseract unavailable and ocr_required is on"
+            return True, "tesseract unavailable - accepted without text check"
+
+        try:
+            raw_text = self._ocr_match_dialog_text(img)
+        except Exception as e:
+            self.logger.warning(f"OCR failed on the match dialog: {e}")
+            raw_text = None
+
+        text = self._normalize_ocr_text(raw_text or "")
+        if not text:
+            if ocr_required:
+                return False, "OCR returned no readable text"
+            self.logger.warning(
+                "OCR returned no readable text for the match dialog - "
+                "accepted without text check."
+            )
+            return True, "no readable text - accepted without check"
+
+        reject_keywords = (
+            self.config_model.ocr_reject_keywords if self.config_model else []
+        )
+        match_keywords = (
+            self.config_model.ocr_match_keywords if self.config_model else []
+        )
+
+        rejected = self._find_keywords(text, reject_keywords)
+        if rejected:
+            return False, f"rejected by keyword(s): {', '.join(rejected)}"
+
+        confirmed = self._find_keywords(text, match_keywords)
+        if confirmed:
+            return True, f"confirmed by keyword(s): {', '.join(confirmed)}"
+
+        return False, f"no match keyword in dialog text: {raw_text.strip()[:120]!r}"
+
+    def _click_dota_relative(self, x_ratio: float, y_ratio: float) -> bool:
+        """Click at a relative position of the Dota 2 window.
+
+        Using the window rect (instead of the primary screen size) keeps the
+        click on the same monitor as the game when Dota 2 runs on a secondary
+        display.
+        """
+        rect = self.window_model.get_dota2_window_rect()
+        if rect:
+            left, top, width, height = rect
+        else:
+            screen_w, screen_h = pyautogui.size()
+            left, top, width, height = 0, 0, screen_w, screen_h
+
+        x = int(left + width * x_ratio)
+        y = int(top + height * y_ratio)
+        pyautogui.click(x, y)
+        return True
 
     def _load_reference_images(self) -> dict:
         """Load reference images for detection"""
@@ -208,8 +433,13 @@ class DetectionModel:
         except Exception as e:
             pass
 
-    def process_detection_result(self, highest_match: str) -> str:
-        """Process detection results and return action taken"""
+    def process_detection_result(self, highest_match: str, img: Optional[Image.Image] = None) -> str:
+        """Process detection results and return action taken
+
+        `img` is the screenshot that produced `highest_match`. It is required
+        for match-found screens, where the dialog text must be read by OCR
+        before pressing the accept key.
+        """
         action = "none"
 
         # Check if auto-focus is enabled
@@ -234,21 +464,31 @@ class DetectionModel:
             pyautogui.press("enter")
             action = "read_check_detected"
         elif highest_match in ["dota", "dota2_plus"]:
-            pyautogui.press("enter")
-            action = "match_detected"
+            # Certify the centred dialog really is the match-found screen.
+            # "Aceitar"/"Accept" alone also appears on friend requests and
+            # party invites, which must not be pressed.
+            accepted, reason = self.validate_match_screen_text(img)
+            if not accepted:
+                self.logger.info(
+                    f"Match accept skipped - dialog text did not certify a "
+                    f"match ({reason})."
+                )
+                action = "match_rejected_by_text"
+            else:
+                pyautogui.press("enter")
+                action = "match_detected"
+                self.logger.info(f"Match accepted: {reason}")
         elif highest_match == "ad":
             action = "ad_detected"
         elif highest_match == "10min":
-            screen_w, screen_h = pyautogui.size()
-            ok_x = int(screen_w * 0.5)
-            ok_y = int(screen_h * 0.555)
-            pyautogui.click(ok_x, ok_y)
+            import time
+            time.sleep(0.3)
+            self._click_dota_relative(0.485, 0.565)
             action = "10min_ok_clicked"
         elif highest_match == "long_wait":
-            screen_w, screen_h = pyautogui.size()
-            ok_x = int(screen_w * 0.5)
-            ok_y = int(screen_h * 0.555)
-            pyautogui.click(ok_x, ok_y)
+            import time
+            time.sleep(0.3)
+            self._click_dota_relative(0.485, 0.565)
             action = "long_wait_ok_clicked"
 
         # Give focus back to the app the user was using

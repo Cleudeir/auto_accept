@@ -131,9 +131,19 @@ class ModernMainView:
         self.title_frame = ctk.CTkFrame(self.header_frame, fg_color="transparent")
         self.title_frame.grid(row=0, column=0, sticky="w", padx=12, pady=5)
         
+        # Read application version (if available)
+        app_version = ""
+        try:
+            version_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "version.txt")
+            if os.path.exists(version_path):
+                with open(version_path, "r", encoding="utf-8") as f:
+                    app_version = f.read().strip()
+        except Exception:
+            app_version = ""
+
         self.app_title = ctk.CTkLabel(
             self.title_frame,
-            text="🎮 Dota 2 Auto Accept",
+            text=f"🎮 Dota 2 Auto Accept{' v' + app_version if app_version else ''}",
             font=ctk.CTkFont(size=16, weight="bold")
         )
         self.app_title.pack()
@@ -784,6 +794,20 @@ class ModernMainView:
                     # No valid image data
                     return
                 
+                # Draw the central crop rectangle that is actually analyzed
+                try:
+                    from PIL import ImageDraw
+                    draw = ImageDraw.Draw(pil_image)
+                    w, h = pil_image.size
+                    cw, ch = 0.42, 0.45
+                    new_w = int(w * cw)
+                    new_h = int(h * ch)
+                    left = (w - new_w) // 2
+                    top = (h - new_h) // 2
+                    draw.rectangle((left, top, left + new_w, top + new_h), outline="red", width=2)
+                except Exception:
+                    pass
+
                 # Resize to fit display area while maintaining aspect ratio
                 display_size = (300, 180)
                 pil_image.thumbnail(display_size, Image.Resampling.LANCZOS)

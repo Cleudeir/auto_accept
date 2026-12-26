@@ -427,7 +427,20 @@ class MainView:
                 # Resize image for compact preview
                 img_copy = img.copy()
                 width, height = img_copy.size
-                
+
+                # Draw the central crop rectangle that is actually analyzed
+                try:
+                    from PIL import ImageDraw
+                    draw = ImageDraw.Draw(img_copy)
+                    cw, ch = 0.42, 0.45
+                    new_w = int(width * cw)
+                    new_h = int(height * ch)
+                    left = (width - new_w) // 2
+                    top = (height - new_h) // 2
+                    draw.rectangle((left, top, left + new_w, top + new_h), outline="red", width=2)
+                except Exception:
+                    pass
+
                 max_width = 280  # Reduced from 360
                 max_height = 180  # Reduced from 240
                 ratio = min(max_width / width, max_height / height)

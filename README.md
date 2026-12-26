@@ -26,10 +26,11 @@ A cross-platform automation tool that automatically accepts Dota 2 matches by de
 ## Features
 
 - **Auto Accept Matches** — Detects the match found popup via image recognition and automatically accepts it
+- **OCR Validation** — Reads the text of the match dialog (Tesseract) to certify it really is the match screen, so friend requests and party invites are never pressed
 - **Screenshot Detection** — Uses SSIM (Structural Similarity Index) to compare reference images against screen captures
 - **Audio Alerts** — Plays an alert sound when a match is found
 - **Telegram Notifications** — Sends real-time notifications (and optional screenshots) to your Telegram
-- **Auto Launch** — Automatically starts Discord and Dota 2 if they aren't running
+- **Auto Launch** — Automatically starts Dota 2 if it isn't running
 - **Multi-Monitor Support** — Auto-detects which monitor Dota 2 is running on
 - **Window Focus** — Automatically focuses the Dota 2 window and presses the accept button
 - **Modern UI** — Built with CustomTkinter (dark/light theme support)
@@ -59,7 +60,8 @@ auto_accept/
 │   │   ├── AD.png                 # Reference image — AD detection
 │   │   ├── read_check.jpg         # Reference image — read check
 │   │   ├── dota_plus.png          # Reference image — Dota Plus
-│   │   └── 10min.png              # Reference image — 10-minute cooldown
+│   │   ├── 10min.png              # Reference image — long matchmaking wait
+│   │   └── tessdata/              # Tesseract language data (eng, por)
 │   ├── controllers/
 │   │   ├── __init__.py
 │   │   ├── main_controller.py         # Orchestrator — ties models, views, detection, and Telegram
@@ -151,15 +153,57 @@ The resulting `auto_accept.exe` will be in the `dist/` directory. It is a standa
 
 ### What Happens on Launch
 
-1. **Discord** — If Discord isn't running, the app attempts to launch it automatically
-2. **Dota 2** — If Dota 2 isn't running, the app launches it via Steam protocol (`steam://rungameid/570`)
-3. **Detection starts** — The app captures screenshots in a loop and compares them against reference images using SSIM
-4. **Match found** — When a match is detected (score above threshold), the app:
+1. **Dota 2** — If Dota 2 isn't running, the app launches it via Steam protocol (`steam://rungameid/570`)
+2. **Detection starts** — The app captures screenshots in a loop and compares them against reference images using SSIM
+3. **Match found** — When a match is detected (score above threshold), the app reads the dialog text with OCR to certify it is the match screen, then:
    - Plays an alert sound
    - Focuses the Dota 2 window
    - Sends a Telegram notification (if configured)
    - Automatically clicks the accept button
-5. **Detection ends** — If an "AD" (ad/cooldown) screen is detected, detection stops
+4. **Detection ends** — If an "AD" (ad/cooldown) screen is detected, detection stops
+
+---
+
+## OCR Validation (match screen certification)
+
+Image matching alone cannot tell a match-found dialog apart from a friend
+request or party invite — they all show an "Aceitar" / "Accept" button and
+look similar at a glance. Before pressing accept, the app runs OCR
+([pytesseract](https://pypi.org/project/pytesseract/)) over the centred
+region of the screen and applies this rule:
+
+1. If the text contains a **reject** keyword (friend request, party invite,
+   coach…) → **never accept**.
+2. Otherwise, if it contains a **match** keyword (`PARTIDA ENCONTRADA`,
+   `YOUR GAME IS READY`, …) → accept.
+3. Otherwise → **do not accept**; the dialog is not certified.
+
+Accepting "Aceitar" is therefore only allowed when match-specific wording is
+present on screen.
+
+### Installing Tesseract
+
+`pytesseract` is a Python wrapper — the **Tesseract binary** must be installed
+separately and is **not** bundled into the `.exe`:
+
+- **Windows**: `winget install UB-Mannheim.TesseractOCR` or install from [UB Mannheim builds](https://github.com/UB-Mannheim/tesseract/wiki), then either add it to `PATH` or set `ocr_tesseract_cmd` in `config.json`.
+- **Linux**: `sudo apt install tesseract-ocr`
+
+The language data is already handled: `bin/tessdata/` ships `eng` and `por`
+traineddata, and the app points `TESSDATA_PREFIX` at it automatically (no admin
+writes needed). Portuguese is preferred when available and English is kept as a
+fallback, so both `ACEITAR PARTIDA` and `YOUR GAME IS READY` are recognised.
+
+If the binary is missing, the app logs a warning once and keeps working
+**without** the text check — set `ocr_required` to `true` to make a missing
+Tesseract block acceptance entirely.
+
+### Cost
+
+One OCR pass takes roughly 0.4–0.6s (dominated by the Tesseract process
+spawn, not by image size). It only runs when the SSIM match says
+`dota`/`dota2_plus`, and results are cached by the exact pixels of the dialog,
+so an unchanging popup is read once.
 
 ---
 
@@ -190,6 +234,11 @@ All settings are stored in `config.json` at the project root. Changes are saved 
 | `telegram_send_screenshots` | `bool` | `true` | Send a screenshot with the notification |
 | `telegram_screenshot_interval` | `int` | `60` | Minimum seconds between screenshot sends |
 | `telegram_notify_events` | `bool` | `true` | Notify on start/stop events too |
+| `ocr_validation_enabled` | `bool` | `true` | Certify the match dialog text with OCR before accepting |
+| `ocr_required` | `bool` | `false` | If `true`, a missing/unreadable OCR blocks the accept instead of falling back |
+| `ocr_tesseract_cmd` | `string` | `""` | Full path to `tesseract.exe` when it is not on `PATH` |
+| `ocr_match_keywords` | `list` | see below | Text that certifies the match screen |
+| `ocr_reject_keywords` | `list` | see below | Text that identifies a different dialog |
 
 ### Example `config.json`
 
@@ -213,7 +262,27 @@ All settings are stored in `config.json` at the project root. Changes are saved 
   "telegram_message": "⚠️ Partida encontrada no Dota 2! Aceitando automaticamente.",
   "telegram_send_screenshots": true,
   "telegram_screenshot_interval": 60,
-  "telegram_notify_events": true
+  "telegram_notify_events": true,
+  "ocr_validation_enabled": true,
+  "ocr_required": false,
+  "ocr_tesseract_cmd": "",
+  "ocr_match_keywords": [
+    "partida encontrada",
+    "sua partida esta pronta",
+    "pronto para lutar",
+    "aceitar partida",
+    "your game is ready",
+    "ready to battle"
+  ],
+  "ocr_reject_keywords": [
+    "pedido de amizade",
+    "novo amigo",
+    "adicionar amigo",
+    "convite de grupo",
+    "convite de partida",
+    "friend request",
+    "party invite"
+  ]
 }
 ```
 
@@ -280,6 +349,8 @@ Log level: `DEBUG` (file) / `INFO` (console).
 |---------|----------|
 | **"No module named sounddevice"** | Run `pip install sounddevice` in your venv |
 | **Detection not working** | Adjust `detection_threshold` in `config.json` (try `0.6` – `0.9`) |
+| **Warning: "Tesseract binary is not usable"** | Install Tesseract OCR and set `ocr_tesseract_cmd`, or disable it with `ocr_validation_enabled: false` |
+| **Popup matched but nothing is accepted** | Check the log for `match accept skipped` and the reason; the dialog text did not certify a match |
 | **Telegram not sending** | Verify bot token & chat ID; ensure you clicked "Start" on your bot |
 | **Wrong monitor detected** | Set `auto_detect_dota_monitor: true` or manually select the monitor in the UI |
 | **App crashes on launch** | Check `src/logs/` for detailed error output |

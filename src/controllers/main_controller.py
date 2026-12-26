@@ -1,7 +1,7 @@
+import io
 import os
 import mss
 import logging
-import psutil
 import requests
 import subprocess
 import threading
@@ -23,7 +23,6 @@ class MainController:
 
     def __init__(self):
         self.logger = logging.getLogger("Dota2AutoAccept.MainController")
-        self._ensure_discord_running()
         self.config_model = ConfigModel()
         self.audio_model = AudioModel()
         self.screenshot_model = ScreenshotModel()
@@ -38,6 +37,7 @@ class MainController:
 
         self._telegram_session = requests.Session()
         self._last_telegram_sent = 0
+        self._last_telegram_photo_sent = 0
         self._last_telegram_event_sent = 0
         self._prev_detection_state = None
         self._detection_active = True
@@ -49,68 +49,22 @@ class MainController:
         else:
             self.view = MainView(config_model=self.config_model)
 
+        # Append application version to the window title
+        try:
+            version_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "..", "version.txt")
+            if os.path.exists(version_path):
+                with open(version_path, "r", encoding="utf-8") as f:
+                    app_version = f.read().strip()
+                if app_version:
+                    self.view.title = f"Dota 2 Auto Accept v{app_version} - Control Panel"
+        except Exception:
+            pass
+
         self._setup_callbacks()
 
         self._initialize_ui()
 
         self._setup_periodic_updates()
-
-    def _ensure_discord_running(self):
-        """Check if Discord is running and launch it if not."""
-        try:
-            discord_found = False
-            for proc in psutil.process_iter(["name"]):
-                try:
-                    pname = proc.info["name"] or ""
-                    if "discord" in pname.lower():
-                        discord_found = True
-                        break
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    continue
-
-            if discord_found:
-                self.logger.info("Discord is already running.")
-                return
-
-            self.logger.info("Discord not found. Attempting to launch Discord...")
-
-            # Common Discord installation paths on Windows
-            discord_paths = [
-                os.path.expandvars(r"%LOCALAPPDATA%\Discord\Update.exe"),
-                os.path.expandvars(r"%LOCALAPPDATA%\Discord\app-*\Discord.exe"),
-                os.path.expandvars(r"%PROGRAMFILES%\Discord\Update.exe"),
-                os.path.expandvars(r"%PROGRAMFILES(X86)%\Discord\Update.exe"),
-            ]
-
-            # Try the most common path first (Update.exe --processStart Discord.exe)
-            update_exe = os.path.expandvars(r"%LOCALAPPDATA%\Discord\Update.exe")
-            if os.path.isfile(update_exe):
-                subprocess.Popen(
-                    [update_exe, "--processStart", "Discord.exe"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                self.logger.info("Discord launched via Update.exe --processStart Discord.exe")
-                return
-
-            # Fallback: find Discord.exe directly
-            import glob
-            for pattern in discord_paths[1:]:
-                matches = glob.glob(pattern)
-                if matches:
-                    discord_exe = matches[-1]  # Take the newest version
-                    subprocess.Popen(
-                        [discord_exe],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    self.logger.info(f"Discord launched via {discord_exe}")
-                    return
-
-            self.logger.warning("Could not find Discord executable in common paths.")
-
-        except Exception as e:
-            self.logger.error(f"Failed to ensure Discord is running: {e}", exc_info=True)
 
     def _ensure_dota2_running(self):
         """Check if Dota 2 is running and launch it via Steam if not."""
@@ -472,6 +426,65 @@ class MainController:
             return
         self._last_telegram_event_sent = now
         self._send_telegram_notification(message, force=False)
+        # Send a screenshot (print) now and again 10s later
+        self._send_telegram_event_photo()
+
+    def _send_telegram_photo(self):
+        """Capture a screenshot and send it as a photo via Telegram."""
+        if not self.config_model.telegram_enabled:
+            return
+        if not self.config_model.telegram_send_screenshots:
+            return
+        bot_token = self.config_model.telegram_bot_token
+        chat_id = self.config_model.telegram_chat_id
+        if not bot_token or not chat_id:
+            return
+
+        now = time.time()
+        if now - self._last_telegram_photo_sent < 3:
+            return
+        self._last_telegram_photo_sent = now
+
+        def capture_and_send():
+            try:
+                img = self.screenshot_model.capture_monitor_screenshot()
+                if img is None:
+                    self.logger.warning("Telegram screenshot: capture returned None.")
+                    return
+
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=85)
+                buf.seek(0)
+
+                self._telegram_session.post(
+                    f"https://api.telegram.org/bot{bot_token}/sendPhoto",
+                    files={"photo": ("screenshot.jpg", buf, "image/jpeg")},
+                    data={"chat_id": chat_id},
+                    timeout=15,
+                )
+                self.logger.debug("Telegram screenshot sent.")
+            except Exception as e:
+                self.logger.warning(f"Telegram screenshot send failed: {e}")
+
+        threading.Thread(target=capture_and_send, daemon=True).start()
+
+    def _schedule_telegram_photo(self, delay: int = 10):
+        """Schedule an extra screenshot (print) to be sent after `delay` seconds."""
+        def _send_later():
+            try:
+                time.sleep(delay)
+                self._send_telegram_photo()
+            except Exception as e:
+                self.logger.debug(f"Delayed Telegram screenshot failed: {e}")
+
+        threading.Thread(target=_send_later, daemon=True).start()
+
+    def _send_telegram_event_photo(self):
+        """Send a screenshot now and another one 10s later for an event."""
+        if not self.config_model.telegram_send_screenshots:
+            return
+        self._send_telegram_photo()
+        self._schedule_telegram_photo(10)
 
     def _fetch_telegram_chat_id(self):
         """Fetch chat id from Telegram getUpdates using the bot token."""
@@ -546,6 +559,8 @@ class MainController:
             return
         self.logger.debug("[EVENT] 🎮 MATCH FOUND! 🎮")
         self._send_telegram_notification(self.config_model.telegram_message)
+        # Send a screenshot (print) now and again 10s later
+        self._send_telegram_event_photo()
 
     def _on_detection_update(self, img, highest_match, match_score=None):
         """Handle detection update event"""
@@ -575,8 +590,8 @@ class MainController:
         if self._prev_detection_state == "ad" or self.detection_controller.match_found:
             self.logger.debug("Match accepted and game started — closing auto-accept app.")
             self._send_telegram_event("closed", "🎮 Game Started — Dota 2 Auto Accept closing automatically.")
-            # Give a moment for the notification to send, then close
-            self.view.after(500, self._close_app)
+            # Give a moment for the notification/photo to send, then close
+            self.view.after(2000, self._close_app)
         else:
             # Detection ended for other reasons (stopped by user, error, etc.)
             self._send_telegram_event("stopped", "🛑 Detection Stopped — Monitoring ended.")

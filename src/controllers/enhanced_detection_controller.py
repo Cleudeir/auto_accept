@@ -78,7 +78,7 @@ class EnhancedDetectionController:
                         "long_wait",
                     ]:
                         action = self.detection_model.process_detection_result(
-                            highest_match
+                            highest_match, img
                         )
 
                         if action == "read_check_detected":

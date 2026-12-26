@@ -303,6 +303,32 @@ class WindowModel:
 
         return sorted(dota_windows, key=window_priority, reverse=True)
 
+    def get_dota2_window_rect(self) -> Optional[Tuple[int, int, int, int]]:
+        """Return (left, top, width, height) of the best Dota 2 window.
+
+        Used to translate a relative position on the game screen into an
+        absolute screen coordinate, so clicks land on the right monitor even
+        when Dota 2 is not on the primary display.
+        """
+        try:
+            windows = self._get_sorted_dota2_windows()
+            if not windows:
+                return None
+            hwnd = windows[0]["hwnd"]
+            info = self.get_window_info(hwnd)
+            rect = info.get("rect")
+            if not rect:
+                return None
+            left, top, right, bottom = rect
+            width = right - left
+            height = bottom - top
+            if width <= 0 or height <= 0:
+                return None
+            return left, top, width, height
+        except Exception as e:
+            self.logger.debug(f"get_dota2_window_rect failed: {e}")
+            return None
+
     def get_foreground_window(self) -> Optional[int]:
         """Return the HWND of the currently focused (foreground) window"""
         if platform.system() != "Windows":

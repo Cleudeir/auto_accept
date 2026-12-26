@@ -69,7 +69,7 @@ class DetectionController:
                         "long_wait",
                     ]:
                         action = self.detection_model.process_detection_result(
-                            highest_match
+                            highest_match, img
                         )
 
                         if action == "read_check_detected":
@@ -81,6 +81,11 @@ class DetectionController:
                             self.match_found = True
                             if self.on_match_found:
                                 self.on_match_found()
+                        elif action == "match_rejected_by_text":
+                            self.logger.info(
+                                "Dialog looked like the match screen but its "
+                                "text did not certify it - accept skipped."
+                            )
                    
                     if self.on_detection_update:
                         self.on_detection_update(img, highest_match, highest_score)
